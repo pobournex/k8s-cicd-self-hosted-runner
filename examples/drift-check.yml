@@ -1,0 +1,74 @@
+# Example: daily check that a hand-managed production server still matches the repo.
+# Names, hosts and metric names are generic placeholders. Kept in examples/ so a public repo
+# cannot start jobs on a self-hosted runner; the real copy lives in .github/workflows/.
+name: Drift check (production vs repo)
+
+on:
+  schedule:
+    - cron: '17 13 * * *'                # daily; odd minute avoids the busy top of the hour
+  workflow_dispatch:
+
+concurrency:
+  group: app-drift
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  drift:
+    runs-on: [self-hosted, linux, k8s]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch file hashes from production
+        run: |
+          set -euo pipefail
+          # Restricted key: works only for a locked user whose forced command prints file hashes.
+          ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            -i "$HOME/.ssh/drift_check" driftcheck@PROD_HOST > /tmp/prod.txt
+          wc -l /tmp/prod.txt
+
+      - name: Compare with repo
+        run: |
+          python3 - <<'PY'
+          import re, subprocess, sys, time
+          # Secrets, vendored libraries and similar are left out of both sides.
+          excl = re.compile(r'^(vendor|\.well-known|\.git)/|(^|/)(config\.php|\.htpasswd|\.env[^/]*)$|\.(key|pem|log|sql)$')
+          prod = {}
+          for l in open('/tmp/prod.txt'):
+              h, _, p = l.rstrip('\n').partition('  ')
+              if h and p and not excl.search(p):
+                  prod[p] = h
+          if len(prod) < 50:
+              # An empty or truncated list must never look like "no drift".
+              sys.exit('Production list too small, refusing to push: %d' % len(prod))
+          repo = {}
+          out = subprocess.run(['git', 'ls-files', '-s'], capture_output=True, text=True, check=True).stdout
+          for l in out.splitlines():
+              meta, p = l.split('\t', 1)
+              if not excl.search(p):
+                  repo[p] = meta.split()[1]          # git blob hash
+          changed = sorted(p for p in prod if p in repo and prod[p] != repo[p])
+          stray = sorted(p for p in prod if p not in repo)
+          esc = lambda s: s.replace('\\', '\\\\').replace('"', '\\"')
+          lines = ['# TYPE app_drift_file gauge']
+          for p in changed:
+              lines.append('app_drift_file{file="%s",kind="changed"} 1' % esc(p))
+          for p in stray:
+              lines.append('app_drift_file{file="%s",kind="stray"} 1' % esc(p))
+          lines.append('# TYPE app_drift_last_success_timestamp_seconds gauge')
+          lines.append('app_drift_last_success_timestamp_seconds %d' % int(time.time()))
+          open('/tmp/drift.prom', 'w').write('\n'.join(lines) + '\n')
+          print('Checked %d files on production' % len(prod))
+          print('CHANGED:', changed or 'none')
+          print('STRAY:', stray or 'none')
+          PY
+
+      - name: Push result to Pushgateway
+        run: |
+          set -euo pipefail
+          IP=$(kubectl -n monitoring get svc pushgateway -o jsonpath='{.spec.clusterIP}')
+          # Each push replaces the last one, so an alert clears when the files match again.
+          curl -sf -X PUT --data-binary @/tmp/drift.prom "http://$IP:9091/metrics/job/app-drift"
+          echo "Pushed to Pushgateway"

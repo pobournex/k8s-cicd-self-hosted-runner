@@ -1,0 +1,73 @@
+# Example: build on GitHub's cloud, deploy from a self-hosted runner inside the private network.
+# Names are generic placeholders. This file lives in examples/ on purpose: a public repo must not
+# be able to start jobs on a self-hosted runner. In the real (private) repo it lives in .github/workflows/.
+name: Build and deploy app
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'docs/**']   # docs-only commits do not trigger a deploy
+  workflow_dispatch:
+
+concurrency:
+  group: app-deploy
+  cancel-in-progress: false              # never cancel a deploy halfway
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: your-registry-user/app          # placeholder
+  NAMESPACE: app
+  DEPLOYMENT: app
+  CONTAINER: app
+
+jobs:
+  build:
+    runs-on: ubuntu-latest               # GitHub's cloud: no access to the private cluster needed
+    outputs:
+      tag: ${{ steps.vars.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check PHP syntax
+        run: find . -name '*.php' -not -path './vendor/*' -print0 | xargs -0 -n1 php -l
+
+      - name: Make the image tag from the commit
+        id: vars
+        run: echo "tag=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}   # repository secrets, never in the file
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push the image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ env.IMAGE }}:${{ steps.vars.outputs.tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    needs: build
+    runs-on: [self-hosted, linux, k8s]   # runner inside the private network; pulls work out, no inbound ports
+    steps:
+      - name: Roll out the new image, undo it if it fails
+        env:
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          set -u
+          kubectl -n "$NAMESPACE" set image "deployment/$DEPLOYMENT" "$CONTAINER=$IMAGE:$TAG"
+          kubectl -n "$NAMESPACE" annotate "deployment/$DEPLOYMENT" kubernetes.io/change-cause="deploy $TAG" --overwrite
+          if ! kubectl -n "$NAMESPACE" rollout status "deployment/$DEPLOYMENT" --timeout=180s; then
+            echo "Rollout failed, rolling back"
+            kubectl -n "$NAMESPACE" rollout undo "deployment/$DEPLOYMENT"
+            kubectl -n "$NAMESPACE" rollout status "deployment/$DEPLOYMENT" --timeout=120s
+            exit 1                        # the run still ends red so the failure is visible
+          fi
+          echo "Deployed $IMAGE:$TAG"

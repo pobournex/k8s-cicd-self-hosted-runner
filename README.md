@@ -36,6 +36,15 @@ flowchart LR
 | Drift check | Daily workflow plus a manual trigger. Hashes every web file on the production server, compares with the repo and reports `changed` and `stray` files to Prometheus and Discord. |
 | SLI | Availability error ratio recorded in Prometheus from real request data, for production and for the Kubernetes copy. |
 
+## Pipeline files
+
+Both workflows are in [`examples/`](examples/) with generic names. They sit there on purpose: files in `.github/workflows/` run on GitHub, and a public repo should never be able to start jobs on a self-hosted runner. In the private repo they live in `.github/workflows/`.
+
+| File | Trigger | What it does |
+| --- | --- | --- |
+| [`examples/build-deploy.yml`](examples/build-deploy.yml) | Push to `main` (docs-only changes ignored) or manual | **Build** on GitHub's cloud: PHP syntax check, image tagged with the 7-character commit SHA, pushed to the registry. **Deploy** on the self-hosted runner: `kubectl set image`, wait with `rollout status` for up to 180 seconds, and `rollout undo` plus a red run if it fails. Runs never overlap and are never cancelled midway. |
+| [`examples/drift-check.yml`](examples/drift-check.yml) | Daily at 13:17 UTC or manual | Fetches file hashes from production over the restricted SSH key, compares them with the repo's git blob hashes, and writes one metric per `changed` or `stray` file plus a last-success timestamp. It refuses to push if the hash list looks truncated, so an empty list never reads as "no drift". The result goes to the Pushgateway. |
+
 ## Design decisions
 
 | Decision | Why |
