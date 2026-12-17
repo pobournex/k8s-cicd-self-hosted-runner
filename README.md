@@ -73,6 +73,8 @@ Both workflows are in [`examples/`](examples/) with generic names. They sit ther
 
 In total: one good deploy, one automatic rollback and one recovery deploy, all from `git push`.
 
+![Pipeline runs: the red run is the deliberate rollback test, the next green run is the recovery](docs/build-deploy-runs.png)
+
 **Drift alert test.** A fake metric was pushed first and the alert reached Discord. Then I created a harmless file on the production server and ran the workflow: a firing alert named the file with `kind = stray`. Removing the file and re-running produced the resolved message.
 
 **Least-privilege rollback.** After switching the runner to the limited account, I tested rollback by hand: a non-existent image tag timed out after 60 seconds as planned, `rollout undo` restored the previous image and the rollout finished. Running the rollback through the workflow with a deliberately broken commit under the limited account is still to do.
@@ -85,6 +87,8 @@ The workflow runs daily and can be started by hand. It asks the production serve
 - `stray`: a file on production that is not in the repo, such as a forgotten backup.
 
 Secrets, vendored libraries and the `.well-known` folder are left out of both sides. Results go to a Pushgateway as one metric per differing file. Each push replaces the last one, so an alert clears by itself when the files match again. A second rule fires if no check has succeeded for 2 days, so a silent failure is never mistaken for "no drift".
+
+![Daily drift check runs, scheduled and manual](docs/drift-check-runs.png)
 
 When an alert fires: look at the file and its modified time, decide whether the change was intentional, then either commit it (the pipeline deploys it) or restore production from the repo. A one-command sync script copies changed files from production into a clone of the repo, lists them for review, scans for secret patterns, and asks before committing and pushing.
 
